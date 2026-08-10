@@ -1,0 +1,20 @@
+# Build products and SwiftPM caches
+build/
+.build/
+.swiftpm/
+
+# Xcode and macOS local state
+DerivedData/
+*.xcuserstate
+xcuserdata/
+.DS_Store
+
+# Local OAuth configuration and credentials
+GoogleOAuthClient.json
+*client_secret*.json
+*oauth*.json
+
+# Editor files
+.vscode/
+.idea/
+*.swp
