@@ -26,6 +26,8 @@ struct CalendarDescriptor: Identifiable {
 
 struct UpcomingCalendarEvent: Identifiable {
     let id: String
+    let googleEventID: String
+    let calendarID: String
     let title: String
     let startDate: Date
     let endDate: Date
@@ -33,6 +35,7 @@ struct UpcomingCalendarEvent: Identifiable {
     let calendarTitle: String
     let sourceTitle: String
     let color: NSColor
+    let canEdit: Bool
 }
 
 @MainActor
@@ -315,6 +318,58 @@ final class CalendarController: ObservableObject {
                     title: cleanTitle,
                     startDate: startDate,
                     endDate: endDate
+                )
+                try Task.checkCancellation()
+                completion(.success(()))
+                refresh()
+            } catch is CancellationError {
+                // Disconnecting owns the next UI state.
+            } catch {
+                completion(.failure(error))
+            }
+            isCreatingEvent = false
+            eventCreationTask = nil
+        }
+    }
+
+    func updateEvent(
+        eventID: String,
+        title: String,
+        startDate: Date,
+        endDate: Date,
+        calendarID: String,
+        preserveAllDay: Bool,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else {
+            completion(.failure(GoogleCalendarError.message("Enter an event title.")))
+            return
+        }
+        guard writableCalendars.contains(where: { $0.id == calendarID }) else {
+            completion(.failure(GoogleCalendarError.message("This calendar is read-only.")))
+            return
+        }
+        guard endDate > startDate else {
+            completion(.failure(GoogleCalendarError.message("End must be after start.")))
+            return
+        }
+        guard !isCreatingEvent else { return }
+
+        isCreatingEvent = true
+        eventCreationTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let token = try await validAccessToken()
+                try Task.checkCancellation()
+                try await GoogleCalendarAPI.updateEvent(
+                    accessToken: token,
+                    calendarID: calendarID,
+                    eventID: eventID,
+                    title: cleanTitle,
+                    startDate: startDate,
+                    endDate: endDate,
+                    preserveAllDay: preserveAllDay
                 )
                 try Task.checkCancellation()
                 completion(.success(()))
@@ -692,14 +747,17 @@ private enum GoogleCalendarAPI {
                   let start = item.start?.resolvedDate,
                   let end = item.end?.resolvedDate else { return nil }
             return UpcomingCalendarEvent(
-                id: "\(item.id)-\(start.timeIntervalSince1970)",
+                id: "\(calendar.id)-\(item.id)-\(start.timeIntervalSince1970)",
+                googleEventID: item.id,
+                calendarID: calendar.id,
                 title: item.summary?.isEmpty == false ? item.summary! : "Untitled event",
                 startDate: start,
                 endDate: end,
                 isAllDay: item.start?.date != nil,
                 calendarTitle: calendar.title,
                 sourceTitle: "Google",
-                color: calendar.color
+                color: calendar.color,
+                canEdit: calendar.canWrite
             )
         }
     }
@@ -738,6 +796,76 @@ private enum GoogleCalendarAPI {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(body)
         _ = try await HTTPClient.successData(for: request)
+    }
+
+    static func updateEvent(
+        accessToken: String,
+        calendarID: String,
+        eventID: String,
+        title: String,
+        startDate: Date,
+        endDate: Date,
+        preserveAllDay: Bool
+    ) async throws {
+        let encodedCalendarID = encodedPathSegment(calendarID)
+        let encodedEventID = encodedPathSegment(eventID)
+        let url = URL(
+            string: "https://www.googleapis.com/calendar/v3/calendars/\(encodedCalendarID)/events/\(encodedEventID)"
+        )!
+        let body = eventMutationBody(
+            title: title,
+            startDate: startDate,
+            endDate: endDate,
+            allDay: preserveAllDay
+        )
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "PATCH"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        _ = try await HTTPClient.successData(for: request)
+    }
+
+    private static func encodedPathSegment(_ value: String) -> String {
+        value.addingPercentEncoding(
+            withAllowedCharacters: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        ) ?? value
+    }
+
+    private static func eventMutationBody(
+        title: String,
+        startDate: Date,
+        endDate: Date,
+        allDay: Bool
+    ) -> GoogleEventMutationRequest {
+        if allDay {
+            let formatter = DateFormatter()
+            formatter.calendar = Foundation.Calendar(identifier: .gregorian)
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = .current
+            formatter.dateFormat = "yyyy-MM-dd"
+            return GoogleEventMutationRequest(
+                summary: title,
+                start: GoogleEventMutationTime(date: formatter.string(from: startDate)),
+                end: GoogleEventMutationTime(date: formatter.string(from: endDate))
+            )
+        }
+
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        let timeZone = TimeZone.current.identifier
+        return GoogleEventMutationRequest(
+            summary: title,
+            start: GoogleEventMutationTime(
+                dateTime: formatter.string(from: startDate),
+                timeZone: timeZone
+            ),
+            end: GoogleEventMutationTime(
+                dateTime: formatter.string(from: endDate),
+                timeZone: timeZone
+            )
+        )
     }
 
     private static func authorizedData(url: URL, accessToken: String) async throws -> Data {
@@ -807,6 +935,24 @@ private struct GoogleCreateEventRequest: Encodable {
 private struct GoogleCreateEventTime: Encodable {
     let dateTime: String
     let timeZone: String
+}
+
+private struct GoogleEventMutationRequest: Encodable {
+    let summary: String
+    let start: GoogleEventMutationTime
+    let end: GoogleEventMutationTime
+}
+
+private struct GoogleEventMutationTime: Encodable {
+    let date: String?
+    let dateTime: String?
+    let timeZone: String?
+
+    init(date: String? = nil, dateTime: String? = nil, timeZone: String? = nil) {
+        self.date = date
+        self.dateTime = dateTime
+        self.timeZone = timeZone
+    }
 }
 
 private struct GoogleEventItem: Decodable {

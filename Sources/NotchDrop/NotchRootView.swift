@@ -870,6 +870,7 @@ private struct CalendarView: View {
     @ObservedObject var controller: CalendarController
     let onModalPresentationChanged: (Bool) -> Void
     @State private var showingEventComposer = false
+    @State private var editingEvent: UpcomingCalendarEvent?
 
     var body: some View {
         Group {
@@ -888,10 +889,13 @@ private struct CalendarView: View {
         }
         .onAppear { controller.activate() }
         .onChange(of: showingEventComposer) { _, isPresented in
-            onModalPresentationChanged(isPresented)
+            onModalPresentationChanged(isPresented || editingEvent != nil)
+        }
+        .onChange(of: editingEvent?.id) { _, eventID in
+            onModalPresentationChanged(showingEventComposer || eventID != nil)
         }
         .onDisappear {
-            if showingEventComposer {
+            if showingEventComposer || editingEvent != nil {
                 onModalPresentationChanged(false)
             }
             controller.deactivate()
@@ -1098,7 +1102,19 @@ private struct CalendarView: View {
                                 .padding(.top, group.id == eventGroups.first?.id ? 0 : 5)
 
                             ForEach(group.events) { event in
-                                CalendarEventRow(event: event)
+                                CalendarEventRow(event: event) {
+                                    editingEvent = event
+                                }
+                                .popover(
+                                    isPresented: editingEventPresented(for: event),
+                                    arrowEdge: .top
+                                ) {
+                                    CalendarEventComposer(
+                                        controller: controller,
+                                        isPresented: editingEventPresented(for: event),
+                                        event: event
+                                    )
+                                }
                             }
                         }
                     }
@@ -1116,6 +1132,19 @@ private struct CalendarView: View {
         }
         .map { CalendarEventDayGroup(date: $0.key, events: $0.value) }
         .sorted { $0.date < $1.date }
+    }
+
+    private func editingEventPresented(for event: UpcomingCalendarEvent) -> Binding<Bool> {
+        Binding(
+            get: { editingEvent?.id == event.id },
+            set: { isPresented in
+                if isPresented {
+                    editingEvent = event
+                } else if editingEvent?.id == event.id {
+                    editingEvent = nil
+                }
+            }
+        )
     }
 }
 
@@ -1166,6 +1195,8 @@ private struct CalendarDayHeader: View {
 
 private struct CalendarEventRow: View {
     let event: UpcomingCalendarEvent
+    let onEdit: () -> Void
+    @State private var isHovered = false
 
     var body: some View {
         HStack(spacing: 9) {
@@ -1202,7 +1233,11 @@ private struct CalendarEventRow: View {
 
             Spacer(minLength: 0)
 
-            if isHappeningNow {
+            if isHovered, event.canEdit {
+                Image(systemName: "pencil")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.48))
+            } else if isHappeningNow {
                 Text("NOW")
                     .font(.system(size: 7, weight: .bold, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.74))
@@ -1213,8 +1248,16 @@ private struct CalendarEventRow: View {
         .background(.white.opacity(0.038), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .stroke(.white.opacity(0.06), lineWidth: 1)
+                .stroke(.white.opacity(isHovered && event.canEdit ? 0.13 : 0.06), lineWidth: 1)
         }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if event.canEdit { onEdit() }
+        }
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) { isHovered = hovering }
+        }
+        .help(event.canEdit ? "Edit event" : "This calendar is read-only")
     }
 
     private var isHappeningNow: Bool {

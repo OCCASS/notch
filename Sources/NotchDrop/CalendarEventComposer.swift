@@ -4,6 +4,7 @@ import SwiftUI
 struct CalendarEventComposer: View {
     @ObservedObject var controller: CalendarController
     @Binding var isPresented: Bool
+    private let existingEvent: UpcomingCalendarEvent?
 
     @State private var title = ""
     @State private var startDate: Date
@@ -14,30 +15,35 @@ struct CalendarEventComposer: View {
     @State private var showsCalendars = false
     @FocusState private var titleFocused: Bool
 
-    init(controller: CalendarController, isPresented: Binding<Bool>) {
+    init(
+        controller: CalendarController,
+        isPresented: Binding<Bool>,
+        event: UpcomingCalendarEvent? = nil
+    ) {
         self.controller = controller
         _isPresented = isPresented
-        let start = Self.defaultStartDate
+        existingEvent = event
+        let start = event?.startDate ?? Self.defaultStartDate
+        _title = State(initialValue: event?.title ?? "")
         _startDate = State(initialValue: start)
-        _endDate = State(initialValue: start.addingTimeInterval(3_600))
-        _calendarID = State(initialValue: controller.defaultCreationCalendarID ?? "")
+        _endDate = State(initialValue: event?.endDate ?? start.addingTimeInterval(3_600))
+        _calendarID = State(initialValue: event?.calendarID ?? controller.defaultCreationCalendarID ?? "")
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             header
             titleField
-            dateField(.start)
 
-            if activeDateField == .start {
-                ComposerDateTimePicker(date: startBinding)
-                    .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+            HStack(spacing: 8) {
+                dateField(.start)
+                dateField(.end)
             }
 
-            dateField(.end)
-
-            if activeDateField == .end {
-                ComposerDateTimePicker(date: endBinding)
+            if let activeDateField {
+                ComposerDateTimePicker(
+                    date: activeDateField == .start ? startBinding : endBinding
+                )
                     .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
             }
 
@@ -45,46 +51,61 @@ struct CalendarEventComposer: View {
                 calendars: controller.writableCalendars,
                 selectedID: $calendarID,
                 isExpanded: $showsCalendars,
-                onExpand: { activeDateField = nil }
+                onExpand: { activeDateField = nil },
+                allowsSelection: existingEvent == nil
             )
 
-            Rectangle().fill(.white.opacity(0.08)).frame(height: 1)
+            Rectangle().fill(.white.opacity(0.065)).frame(height: 1)
             footer
         }
-        .padding(14)
-        .frame(width: 350)
-        .background(Color(red: 0.035, green: 0.035, blue: 0.035))
+        .padding(16)
+        .frame(width: 380)
+        .background(Color(red: 0.028, green: 0.028, blue: 0.028))
         .preferredColorScheme(.dark)
         .onAppear {
             if calendarID.isEmpty { calendarID = controller.defaultCreationCalendarID ?? "" }
-            DispatchQueue.main.async { titleFocused = true }
+            if existingEvent == nil {
+                DispatchQueue.main.async { titleFocused = true }
+            }
         }
     }
 
     private var header: some View {
         HStack {
-            Text("New event").font(.system(size: 15, weight: .semibold))
+            Text(existingEvent == nil ? "New event" : "Edit event")
+                .font(.system(size: 14, weight: .semibold))
             Spacer()
             Text(durationLabel)
-                .font(.system(size: 8, weight: .medium, design: .monospaced))
-                .tracking(0.5)
-                .foregroundStyle(.white.opacity(0.28))
+                .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                .tracking(0.35)
+                .foregroundStyle(.white.opacity(0.42))
+                .padding(.horizontal, 8)
+                .frame(height: 22)
+                .background(.white.opacity(0.045), in: Capsule())
+                .overlay { Capsule().stroke(.white.opacity(0.06), lineWidth: 1) }
         }
     }
 
     private var titleField: some View {
-        HStack(spacing: 10) {
-            ComposerLabel(text: "TITLE")
+        VStack(alignment: .leading, spacing: 5) {
+            Text("EVENT TITLE")
+                .font(.system(size: 7, weight: .semibold, design: .monospaced))
+                .tracking(0.55)
+                .foregroundStyle(.white.opacity(0.34))
+
             TextField("What is happening?", text: $title)
                 .textFieldStyle(.plain)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.white.opacity(0.90))
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.white.opacity(0.92))
                 .focused($titleFocused)
-                .onSubmit(addEvent)
+                .onSubmit(saveEvent)
         }
-        .padding(.horizontal, 11)
-        .frame(height: 38)
-        .background(fieldBackground(active: titleFocused))
+        .padding(.horizontal, 12)
+        .frame(height: 54)
+        .background(
+            .white.opacity(titleFocused ? 0.06 : 0.032),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
         .overlay(fieldBorder(active: titleFocused))
     }
 
@@ -110,12 +131,13 @@ struct CalendarEventComposer: View {
             .buttonStyle(ComposerPressStyle())
             .keyboardShortcut(.cancelAction)
 
-            Button(action: addEvent) {
+            Button(action: saveEvent) {
                 ZStack {
                     if controller.isCreatingEvent {
                         ProgressView().controlSize(.mini)
                     } else {
-                        Text("Add event").font(.system(size: 10, weight: .semibold))
+                        Text(existingEvent == nil ? "Add event" : "Save")
+                            .font(.system(size: 10, weight: .semibold))
                     }
                 }
                 .foregroundStyle(.black.opacity(0.88))
@@ -148,9 +170,8 @@ struct CalendarEventComposer: View {
         Binding(
             get: { startDate },
             set: { value in
-                let duration = max(300, endDate.timeIntervalSince(startDate))
                 startDate = value
-                if endDate <= value { endDate = value.addingTimeInterval(duration) }
+                endDate = value.addingTimeInterval(3_600)
             }
         )
     }
@@ -175,29 +196,43 @@ struct CalendarEventComposer: View {
         return rest == 0 ? "\(hours) HOUR\(hours == 1 ? "" : "S")" : "\(hours)H \(rest)M"
     }
 
-    private func addEvent() {
+    private func saveEvent() {
         guard canAdd, !controller.isCreatingEvent else { return }
         errorMessage = nil
-        controller.createEvent(
-            title: title,
-            startDate: startDate,
-            endDate: endDate,
-            calendarID: calendarID
-        ) { result in
+
+        let completion: (Result<Void, Error>) -> Void = { result in
             switch result {
             case .success: isPresented = false
             case .failure(let error): errorMessage = error.localizedDescription
             }
         }
-    }
 
-    private func fieldBackground(active: Bool) -> some ShapeStyle {
-        Color.white.opacity(active ? 0.075 : 0.05)
+        if let existingEvent {
+            controller.updateEvent(
+                eventID: existingEvent.googleEventID,
+                title: title,
+                startDate: startDate,
+                endDate: endDate,
+                calendarID: existingEvent.calendarID,
+                preserveAllDay: existingEvent.isAllDay &&
+                    startDate == existingEvent.startDate &&
+                    endDate == existingEvent.endDate,
+                completion: completion
+            )
+        } else {
+            controller.createEvent(
+                title: title,
+                startDate: startDate,
+                endDate: endDate,
+                calendarID: calendarID,
+                completion: completion
+            )
+        }
     }
 
     private func fieldBorder(active: Bool) -> some View {
         RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .stroke(.white.opacity(active ? 0.16 : 0.075), lineWidth: 1)
+            .stroke(.white.opacity(active ? 0.15 : 0.06), lineWidth: 1)
     }
 
     private static var defaultStartDate: Date {
@@ -218,7 +253,7 @@ private struct ComposerLabel: View {
         Text(text)
             .font(.system(size: 8, weight: .semibold, design: .monospaced))
             .tracking(0.55)
-            .foregroundStyle(.white.opacity(0.28))
+            .foregroundStyle(.white.opacity(0.34))
             .frame(width: 54, alignment: .leading)
     }
 }
@@ -231,26 +266,36 @@ private struct ComposerDateFieldView: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 10) {
-                ComposerLabel(text: label)
-                Text(date.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated)))
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.82))
-                Spacer(minLength: 0)
-                Text(date.formatted(date: .omitted, time: .shortened))
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.90))
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 7, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.28))
-                    .rotationEffect(.degrees(isExpanded ? 180 : 0))
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(label)
+                        .font(.system(size: 7, weight: .semibold, design: .monospaced))
+                        .tracking(0.55)
+                        .foregroundStyle(.white.opacity(0.34))
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 6, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.24))
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                }
+
+                HStack(spacing: 5) {
+                    Text(date.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated)))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    Text(date.formatted(date: .omitted, time: .shortened))
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.94))
+                }
             }
             .padding(.horizontal, 11)
-            .frame(height: 38)
-            .background(.white.opacity(isExpanded ? 0.075 : 0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .frame(maxWidth: .infinity, minHeight: 55)
+            .background(.white.opacity(isExpanded ? 0.06 : 0.032), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(.white.opacity(isExpanded ? 0.16 : 0.075), lineWidth: 1)
+                    .stroke(.white.opacity(isExpanded ? 0.15 : 0.06), lineWidth: 1)
             }
         }
         .buttonStyle(ComposerPressStyle())
@@ -260,12 +305,16 @@ private struct ComposerDateFieldView: View {
 private struct ComposerDateTimePicker: View {
     @Binding var date: Date
     @State private var visibleMonth: Date
+    @State private var timeText: String
+    @State private var timeInputIsInvalid = false
+    @FocusState private var timeInputFocused: Bool
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 4), count: 7)
 
     init(date: Binding<Date>) {
         _date = date
         _visibleMonth = State(initialValue: Self.monthStart(date.wrappedValue))
+        _timeText = State(initialValue: Self.formattedTime(date.wrappedValue))
     }
 
     var body: some View {
@@ -279,6 +328,15 @@ private struct ComposerDateTimePicker: View {
         .overlay {
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .stroke(.white.opacity(0.075), lineWidth: 1)
+        }
+        .onChange(of: date) { _, newDate in
+            if !timeInputFocused {
+                timeText = Self.formattedTime(newDate)
+                timeInputIsInvalid = false
+            }
+        }
+        .onChange(of: timeInputFocused) { _, isFocused in
+            if !isFocused { commitTypedTime() }
         }
     }
 
@@ -319,10 +377,25 @@ private struct ComposerDateTimePicker: View {
             Spacer()
             ComposerTimeButton(text: "−1h") { shiftTime(-3_600) }
             ComposerTimeButton(icon: "minus") { shiftTime(-900) }
-            Text(date.formatted(date: .omitted, time: .shortened))
+            TextField("HH:MM", text: $timeText)
+                .textFieldStyle(.plain)
                 .font(.system(size: 13, weight: .semibold, design: .monospaced))
                 .foregroundStyle(.white.opacity(0.94))
-                .frame(minWidth: 54)
+                .multilineTextAlignment(.center)
+                .frame(width: 58, height: 24)
+                .background(.white.opacity(timeInputFocused ? 0.085 : 0.045), in: RoundedRectangle(cornerRadius: 6))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(
+                            timeInputIsInvalid
+                                ? Color.red.opacity(0.72)
+                                : Color.white.opacity(timeInputFocused ? 0.18 : 0.06),
+                            lineWidth: 1
+                        )
+                }
+                .focused($timeInputFocused)
+                .onSubmit(commitTypedTime)
+                .help("Type time as HH:MM and press Return")
             ComposerTimeButton(icon: "plus") { shiftTime(900) }
             ComposerTimeButton(text: "+1h") { shiftTime(3_600) }
         }
@@ -388,6 +461,68 @@ private struct ComposerDateTimePicker: View {
     private func shiftTime(_ seconds: TimeInterval) {
         date = date.addingTimeInterval(seconds)
         visibleMonth = Self.monthStart(date)
+        timeText = Self.formattedTime(date)
+        timeInputIsInvalid = false
+    }
+
+    private func commitTypedTime() {
+        guard let typedTime = Self.parseTime(timeText) else {
+            timeInputIsInvalid = true
+            return
+        }
+
+        let calendar = Foundation.Calendar.current
+        var components = calendar.dateComponents([.year, .month, .day], from: date)
+        components.hour = typedTime.hour
+        components.minute = typedTime.minute
+        components.second = 0
+        guard let newDate = calendar.date(from: components) else {
+            timeInputIsInvalid = true
+            return
+        }
+
+        date = newDate
+        visibleMonth = Self.monthStart(newDate)
+        timeText = Self.formattedTime(newDate)
+        timeInputIsInvalid = false
+    }
+
+    private static func parseTime(_ input: String) -> (hour: Int, minute: Int)? {
+        let value = input
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ".", with: ":")
+
+        let hour: Int
+        let minute: Int
+        if value.contains(":") {
+            let parts = value.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                  let parsedHour = Int(parts[0]),
+                  let parsedMinute = Int(parts[1]) else { return nil }
+            hour = parsedHour
+            minute = parsedMinute
+        } else {
+            guard value.allSatisfy(\.isNumber), (1...4).contains(value.count) else { return nil }
+            if value.count <= 2 {
+                guard let parsedHour = Int(value) else { return nil }
+                hour = parsedHour
+                minute = 0
+            } else {
+                let minuteStart = value.index(value.endIndex, offsetBy: -2)
+                guard let parsedHour = Int(value[..<minuteStart]),
+                      let parsedMinute = Int(value[minuteStart...]) else { return nil }
+                hour = parsedHour
+                minute = parsedMinute
+            }
+        }
+
+        guard (0...23).contains(hour), (0...59).contains(minute) else { return nil }
+        return (hour, minute)
+    }
+
+    private static func formattedTime(_ date: Date) -> String {
+        let components = Foundation.Calendar.current.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", components.hour ?? 0, components.minute ?? 0)
     }
 
     private static func monthStart(_ date: Date) -> Date {
@@ -401,6 +536,7 @@ private struct ComposerCalendarField: View {
     @Binding var selectedID: String
     @Binding var isExpanded: Bool
     let onExpand: () -> Void
+    let allowsSelection: Bool
 
     var body: some View {
         VStack(spacing: 4) {
@@ -430,20 +566,23 @@ private struct ComposerCalendarField: View {
                         .foregroundStyle(.white.opacity(0.35))
                 }
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 7, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.28))
-                    .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                if allowsSelection {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 7, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.28))
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                }
             }
             .padding(.horizontal, 11)
-            .frame(height: 38)
-            .background(.white.opacity(isExpanded ? 0.075 : 0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .frame(height: 36)
+            .background(.white.opacity(isExpanded ? 0.06 : 0.032), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(.white.opacity(isExpanded ? 0.16 : 0.075), lineWidth: 1)
+                    .stroke(.white.opacity(isExpanded ? 0.15 : 0.06), lineWidth: 1)
             }
         }
         .buttonStyle(ComposerPressStyle())
+        .disabled(!allowsSelection)
     }
 
     private var calendarList: some View {
