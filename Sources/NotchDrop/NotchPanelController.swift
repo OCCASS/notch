@@ -57,6 +57,7 @@ final class NotchPanelController {
     private var contentWorkItem: DispatchWorkItem?
     private var frameWorkItem: DispatchWorkItem?
     private var globalMouseMonitor: Any?
+    private var modalIsPresented = false
     private var contentRevealNotBefore = Date.distantPast
     private var suppressHoverUntil = Date.distantPast
 
@@ -86,7 +87,10 @@ final class NotchPanelController {
         let root = NotchRootView(
             model: model,
             state: state,
-            onHoverChanged: { [weak self] hovering in self?.hoverChanged(hovering) }
+            onHoverChanged: { [weak self] hovering in self?.hoverChanged(hovering) },
+            onModalPresentationChanged: { [weak self] presented in
+                self?.modalPresentationChanged(presented)
+            }
         )
         panel.contentView = NSHostingView(rootView: root)
         panel.contentView?.wantsLayer = true
@@ -149,6 +153,11 @@ final class NotchPanelController {
     }
 
     private func beginCollapse(force: Bool) {
+        guard force || !modalIsPresented else {
+            revealContentIfNeeded()
+            return
+        }
+
         collapseWorkItem?.cancel()
         collapseWorkItem = nil
         contentWorkItem?.cancel()
@@ -257,8 +266,27 @@ final class NotchPanelController {
         }
     }
 
+    private func modalPresentationChanged(_ presented: Bool) {
+        modalIsPresented = presented
+        if presented {
+            collapseWorkItem?.cancel()
+            collapseWorkItem = nil
+            frameWorkItem?.cancel()
+            frameWorkItem = nil
+            revealContentIfNeeded()
+        } else {
+            updatePointerState()
+        }
+    }
+
     private func updatePointerState() {
         guard Date() >= suppressHoverUntil else { return }
+        if modalIsPresented {
+            collapseWorkItem?.cancel()
+            collapseWorkItem = nil
+            revealContentIfNeeded()
+            return
+        }
         if pointerIsInsidePanel() {
             collapseWorkItem?.cancel()
             collapseWorkItem = nil

@@ -81,7 +81,12 @@ if [[ "$ICON_CREATED" == true ]]; then
         "$ICON_TIFFS_PATH/icon-512.tiff" \
         "$ICON_TIFFS_PATH/icon-1024.tiff" \
         -out "$ICON_TIFFS_PATH/AppIcon.tiff" >/dev/null
-    tiff2icns "$ICON_TIFFS_PATH/AppIcon.tiff" "$RESOURCES_PATH/AppIcon.icns"
+    # tiff2icns can race the final TIFF flush when a fresh app bundle is created.
+    sleep 0.3
+    if ! tiff2icns "$ICON_TIFFS_PATH/AppIcon.tiff" "$RESOURCES_PATH/AppIcon.icns" 2>/dev/null; then
+        sleep 1
+        tiff2icns "$ICON_TIFFS_PATH/AppIcon.tiff" "$RESOURCES_PATH/AppIcon.icns"
+    fi
 fi
 
 codesign \

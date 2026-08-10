@@ -21,6 +21,7 @@ struct CalendarDescriptor: Identifiable {
     let color: NSColor
     let isPrimary: Bool
     let isSelectedInGoogle: Bool
+    let canWrite: Bool
 }
 
 struct UpcomingCalendarEvent: Identifiable {
@@ -41,11 +42,14 @@ final class CalendarController: ObservableObject {
     @Published private(set) var selectedCalendarIDs: Set<String> = []
     @Published private(set) var events: [UpcomingCalendarEvent] = []
     @Published private(set) var isRefreshing = false
+    @Published private(set) var isCreatingEvent = false
     @Published private(set) var configurationError: String?
     @Published var clientIDDraft = ""
     @Published var clientSecretDraft = ""
 
     private let selectionDefaultsKey = "selectedGoogleCalendarIDs"
+    private let authorizationScopeVersionKey = "googleCalendarAuthorizationScopeVersion"
+    private let requiredAuthorizationScopeVersion = 2
     private let credentialsURL = AppDirectories.root.appendingPathComponent("GoogleOAuthClient.json")
     private var oauthClient: GoogleOAuthClient?
     private var accessToken: String?
@@ -53,6 +57,7 @@ final class CalendarController: ObservableObject {
     private var refreshTimer: Timer?
     private var refreshTask: Task<Void, Never>?
     private var authorizationTask: Task<Void, Never>?
+    private var eventCreationTask: Task<Void, Never>?
     private var oauthServer: OAuthLoopbackServer?
     private var pendingVerifier: String?
     private var pendingState: String?
@@ -62,6 +67,12 @@ final class CalendarController: ObservableObject {
         oauthClient = try? GoogleOAuthClient.load(from: credentialsURL)
         clientIDDraft = oauthClient?.clientID ?? ""
         clientSecretDraft = oauthClient?.clientSecret ?? ""
+        let hasCurrentAuthorization = UserDefaults.standard.integer(
+            forKey: authorizationScopeVersionKey
+        ) == requiredAuthorizationScopeVersion
+        if GoogleTokenKeychain.readRefreshToken() != nil, !hasCurrentAuthorization {
+            GoogleTokenKeychain.deleteRefreshToken()
+        }
         if oauthClient == nil {
             connectionState = .needsConfiguration
         } else if GoogleTokenKeychain.readRefreshToken() != nil {
@@ -79,6 +90,16 @@ final class CalendarController: ObservableObject {
             return calendar.title
         }
         return "\(selectedCalendarIDs.count) calendars"
+    }
+
+    var writableCalendars: [CalendarDescriptor] {
+        calendars.filter(\.canWrite)
+    }
+
+    var defaultCreationCalendarID: String? {
+        writableCalendars.first(where: { $0.isPrimary })?.id
+            ?? writableCalendars.first(where: { selectedCalendarIDs.contains($0.id) })?.id
+            ?? writableCalendars.first?.id
     }
 
     func activate() {
@@ -260,6 +281,54 @@ final class CalendarController: ObservableObject {
         refresh()
     }
 
+    func createEvent(
+        title: String,
+        startDate: Date,
+        endDate: Date,
+        calendarID: String,
+        completion: @escaping (Result<Void, Error>) -> Void
+    ) {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else {
+            completion(.failure(GoogleCalendarError.message("Enter an event title.")))
+            return
+        }
+        guard writableCalendars.contains(where: { $0.id == calendarID }) else {
+            completion(.failure(GoogleCalendarError.message("Choose a writable calendar.")))
+            return
+        }
+        guard endDate > startDate else {
+            completion(.failure(GoogleCalendarError.message("End must be after start.")))
+            return
+        }
+        guard !isCreatingEvent else { return }
+
+        isCreatingEvent = true
+        eventCreationTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let token = try await validAccessToken()
+                try Task.checkCancellation()
+                try await GoogleCalendarAPI.createEvent(
+                    accessToken: token,
+                    calendarID: calendarID,
+                    title: cleanTitle,
+                    startDate: startDate,
+                    endDate: endDate
+                )
+                try Task.checkCancellation()
+                completion(.success(()))
+                refresh()
+            } catch is CancellationError {
+                // Disconnecting owns the next UI state.
+            } catch {
+                completion(.failure(error))
+            }
+            isCreatingEvent = false
+            eventCreationTask = nil
+        }
+    }
+
     func disconnect() {
         resetAuthentication(revoke: true)
         connectionState = .signedOut
@@ -271,6 +340,9 @@ final class CalendarController: ObservableObject {
         refreshTask = nil
         authorizationTask?.cancel()
         authorizationTask = nil
+        eventCreationTask?.cancel()
+        eventCreationTask = nil
+        isCreatingEvent = false
         oauthServer?.cancel()
         oauthServer = nil
     }
@@ -314,7 +386,10 @@ final class CalendarController: ObservableObject {
         refreshTask = nil
         authorizationTask?.cancel()
         authorizationTask = nil
+        eventCreationTask?.cancel()
+        eventCreationTask = nil
         isRefreshing = false
+        isCreatingEvent = false
         oauthServer?.cancel()
         oauthServer = nil
         pendingVerifier = nil
@@ -326,6 +401,7 @@ final class CalendarController: ObservableObject {
         calendars = []
         events = []
         selectedCalendarIDs = []
+        UserDefaults.standard.removeObject(forKey: authorizationScopeVersionKey)
 
         if revoke, let token {
             Task { try? await GoogleOAuth.revoke(token: token) }
@@ -375,6 +451,10 @@ final class CalendarController: ObservableObject {
                         )
                     }
                     try GoogleTokenKeychain.storeRefreshToken(refreshToken)
+                    UserDefaults.standard.set(
+                        requiredAuthorizationScopeVersion,
+                        forKey: authorizationScopeVersionKey
+                    )
                     accessToken = token.accessToken
                     accessTokenExpiresAt = Date().addingTimeInterval(TimeInterval(token.expiresIn))
                     connectionState = .connected
@@ -419,7 +499,8 @@ final class CalendarController: ObservableObject {
                     sourceTitle: "Google",
                     color: NSColor(googleHex: $0.backgroundColor) ?? .systemBlue,
                     isPrimary: $0.primary ?? false,
-                    isSelectedInGoogle: $0.selected ?? false
+                    isSelectedInGoogle: $0.selected ?? false,
+                    canWrite: $0.accessRole == "owner" || $0.accessRole == "writer"
                 )
             }
             .sorted {
@@ -505,7 +586,13 @@ private enum GoogleOAuth {
             URLQueryItem(name: "client_id", value: clientID),
             URLQueryItem(name: "redirect_uri", value: redirectURI),
             URLQueryItem(name: "response_type", value: "code"),
-            URLQueryItem(name: "scope", value: "https://www.googleapis.com/auth/calendar.readonly"),
+            URLQueryItem(
+                name: "scope",
+                value: [
+                    "https://www.googleapis.com/auth/calendar.events",
+                    "https://www.googleapis.com/auth/calendar.calendarlist.readonly"
+                ].joined(separator: " ")
+            ),
             URLQueryItem(name: "access_type", value: "offline"),
             URLQueryItem(name: "prompt", value: "consent"),
             URLQueryItem(name: "code_challenge", value: codeChallenge),
@@ -617,6 +704,42 @@ private enum GoogleCalendarAPI {
         }
     }
 
+    static func createEvent(
+        accessToken: String,
+        calendarID: String,
+        title: String,
+        startDate: Date,
+        endDate: Date
+    ) async throws {
+        let encodedID = calendarID.addingPercentEncoding(
+            withAllowedCharacters: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        ) ?? calendarID
+        let url = URL(
+            string: "https://www.googleapis.com/calendar/v3/calendars/\(encodedID)/events"
+        )!
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        let timeZone = TimeZone.current.identifier
+        let body = GoogleCreateEventRequest(
+            summary: title,
+            start: GoogleCreateEventTime(
+                dateTime: formatter.string(from: startDate),
+                timeZone: timeZone
+            ),
+            end: GoogleCreateEventTime(
+                dateTime: formatter.string(from: endDate),
+                timeZone: timeZone
+            )
+        )
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        _ = try await HTTPClient.successData(for: request)
+    }
+
     private static func authorizedData(url: URL, accessToken: String) async throws -> Data {
         var request = URLRequest(url: url)
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
@@ -673,6 +796,17 @@ private struct GoogleCalendarListItem: Decodable {
 
 private struct GoogleEventsResponse: Decodable {
     let items: [GoogleEventItem]?
+}
+
+private struct GoogleCreateEventRequest: Encodable {
+    let summary: String
+    let start: GoogleCreateEventTime
+    let end: GoogleCreateEventTime
+}
+
+private struct GoogleCreateEventTime: Encodable {
+    let dateTime: String
+    let timeZone: String
 }
 
 private struct GoogleEventItem: Decodable {

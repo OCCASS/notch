@@ -6,6 +6,7 @@ struct NotchRootView: View {
     @ObservedObject var state: PanelState
 
     let onHoverChanged: (Bool) -> Void
+    let onModalPresentationChanged: (Bool) -> Void
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -67,7 +68,10 @@ struct NotchRootView: View {
                 case .todo:
                     TodoView(store: model.todos)
                 case .calendar:
-                    CalendarView(controller: model.calendar)
+                    CalendarView(
+                        controller: model.calendar,
+                        onModalPresentationChanged: onModalPresentationChanged
+                    )
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -864,6 +868,8 @@ private struct CalendarOAuthSetupView: View {
 
 private struct CalendarView: View {
     @ObservedObject var controller: CalendarController
+    let onModalPresentationChanged: (Bool) -> Void
+    @State private var showingEventComposer = false
 
     var body: some View {
         Group {
@@ -881,7 +887,15 @@ private struct CalendarView: View {
             }
         }
         .onAppear { controller.activate() }
-        .onDisappear { controller.deactivate() }
+        .onChange(of: showingEventComposer) { _, isPresented in
+            onModalPresentationChanged(isPresented)
+        }
+        .onDisappear {
+            if showingEventComposer {
+                onModalPresentationChanged(false)
+            }
+            controller.deactivate()
+        }
     }
 
     private var calendarLoading: some View {
@@ -917,7 +931,7 @@ private struct CalendarView: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.white.opacity(0.72))
 
-            Text("Read-only access. Tokens stay in your Mac Keychain.")
+            Text("View and create events. Tokens stay in your Mac Keychain.")
                 .font(.system(size: 10))
                 .foregroundStyle(.white.opacity(0.32))
 
@@ -1000,6 +1014,30 @@ private struct CalendarView: View {
                     .tracking(0.45)
                     .foregroundStyle(.white.opacity(0.22))
 
+                Button {
+                    showingEventComposer = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.black.opacity(0.86))
+                        .frame(width: 23, height: 23)
+                        .background(.white.opacity(0.90), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(QuietButtonStyle())
+                .disabled(controller.writableCalendars.isEmpty)
+                .help(
+                    controller.writableCalendars.isEmpty
+                        ? "No writable Google calendars"
+                        : "Add event"
+                )
+                .popover(isPresented: $showingEventComposer, arrowEdge: .top) {
+                    CalendarEventComposer(
+                        controller: controller,
+                        isPresented: $showingEventComposer
+                    )
+                }
+
                 Button(action: controller.refresh) {
                     ZStack {
                         if controller.isRefreshing {
@@ -1080,6 +1118,7 @@ private struct CalendarView: View {
         .sorted { $0.date < $1.date }
     }
 }
+
 
 private struct CalendarEventDayGroup: Identifiable {
     let date: Date
